@@ -1,5 +1,6 @@
 #include <unistd.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <errno.h>
@@ -24,6 +25,7 @@
 #endif
 
 #include "iputils.h"
+#include "utils.h"
 #include "connlimit.h"
 #include "vlan_mon.h"
 
@@ -32,10 +34,6 @@
 #include "memdebug.h"
 
 #define SID_MAX 65536
-
-#ifndef min
-#define min(x,y) ((x)<(y)?(x):(y))
-#endif
 
 struct pppoe_conn_t {
 	struct list_head entry;
@@ -559,7 +557,12 @@ static void print_tag_octets(struct pppoe_tag *tag)
 
 static void print_tag_u16(struct pppoe_tag *tag)
 {
-	log_info2("%i", (uint16_t)ntohs(*(uint16_t *)tag->tag_data));
+	if (ntohs(tag->tag_len) != sizeof(uint16_t)) {
+		log_info2("invalid");
+		return;
+	}
+
+	log_info2("%i", u_read_be16(tag->tag_data));
 }
 
 static void print_packet(const char *ifname, const char *op, uint8_t *pack)
@@ -636,7 +639,7 @@ static void print_packet(const char *ifname, const char *op, uint8_t *pack)
 				if (ntohs(tag->tag_len) < 4)
 					log_info2(" <Vendor-Specific invalid>");
 				else
-					log_info2(" <Vendor-Specific %x>", ntohl(*(uint32_t *)tag->tag_data));
+					log_info2(" <Vendor-Specific %x>", u_read_be32(tag->tag_data));
 				break;
 			case TAG_RELAY_SESSION_ID:
 				log_info2(" <Relay-Session-Id ");
@@ -704,7 +707,10 @@ static void generate_cookie(struct pppoe_serv_t *serv, const uint8_t *src, uint8
 	} else
 		memset(u1.raw + 16, 0, 4);
 
-	*(uint32_t *)(u1.raw + 20) = ts.tv_sec + conf_cookie_timeout;
+	{
+		uint32_t expires = ts.tv_sec + conf_cookie_timeout;
+		memcpy(u1.raw + 20, &expires, sizeof(expires));
+	}
 
 	for (i = 0; i < 3; i++)
 		DES_ecb_encrypt(&u1.b[i], &u2.b[i], &ks, DES_ENCRYPT);
@@ -742,8 +748,12 @@ static int check_cookie(struct pppoe_serv_t *serv, const uint8_t *src, const uin
 	for (i = 0; i < 3; i++)
 		DES_ecb_encrypt(&u2.b[i], &u1.b[i], &ks, DES_DECRYPT);
 
-	if (*(uint32_t *)(u1.raw + 20) < ts.tv_sec)
-		return 1;
+	{
+		uint32_t expires;
+		memcpy(&expires, u1.raw + 20, sizeof(expires));
+		if (expires < ts.tv_sec)
+			return 1;
+	}
 
 	MD5_Init(&ctx);
 	MD5_Update(&ctx, serv->secret, SECRET_LENGTH);
@@ -792,7 +802,7 @@ static int add_tag2(uint8_t *pack, size_t pack_size, const struct pppoe_tag *t)
 {
 	struct pppoe_hdr *hdr = (struct pppoe_hdr *)(pack + ETH_HLEN);
 	struct pppoe_tag *tag = (struct pppoe_tag *)(pack + ETH_HLEN + sizeof(*hdr) + ntohs(hdr->length));
-	if (pack_size <= ETH_HLEN + sizeof(*hdr) + ntohs(hdr->length) + ntohs(t->tag_len) || ntohs(t->tag_len) < 0)
+	if (pack_size <= ETH_HLEN + sizeof(*hdr) + ntohs(hdr->length) + sizeof(*t) + ntohs(t->tag_len))
 		return -1;
 
 	memcpy(tag, t, sizeof(*t) + ntohs(t->tag_len));
@@ -1001,6 +1011,14 @@ connlimit_check:
 	return 0;
 }
 
+int pppoe_serv_pado_delay(struct pppoe_serv_t *serv)
+{
+	if (__atomic_load_n(&serv->pado_delay_set, __ATOMIC_RELAXED))
+		return __atomic_load_n(&serv->pado_delay, __ATOMIC_RELAXED);
+
+	return pado_delay;
+}
+
 static void pppoe_recv_PADI(struct pppoe_serv_t *serv, uint8_t *pack, int size)
 {
 	struct ethhdr *ethhdr = (struct ethhdr *)pack;
@@ -1013,10 +1031,11 @@ static void pppoe_recv_PADI(struct pppoe_serv_t *serv, uint8_t *pack, int size)
 	struct delayed_pado_t *pado;
 	struct timespec ts;
 	uint16_t ppp_max_payload = 0;
+	int delay = pppoe_serv_pado_delay(serv);
 
 	__atomic_add_fetch(&pppoe_stat.PADI_recv, 1, __ATOMIC_RELAXED);
 
-	if (ap_shutdown || pado_delay == -1)
+	if (ap_shutdown || delay == -1)
 		return;
 
 	if (conf_max_starting && ap_session_stat_starting() >= conf_max_starting)
@@ -1043,6 +1062,8 @@ static void pppoe_recv_PADI(struct pppoe_serv_t *serv, uint8_t *pack, int size)
 	len = ntohs(hdr->length);
 	for (n = 0; n < len; n += sizeof(*tag) + ntohs(tag->tag_len)) {
 		tag = (struct pppoe_tag *)(pack + ETH_HLEN + sizeof(*hdr) + n);
+		if (n + sizeof(*tag) > len)
+			return;
 		if (n + sizeof(*tag) + ntohs(tag->tag_len) > len)
 			return;
 		switch (ntohs(tag->tag_type)) {
@@ -1074,7 +1095,7 @@ static void pppoe_recv_PADI(struct pppoe_serv_t *serv, uint8_t *pack, int size)
 				break;
 			case TAG_PPP_MAX_PAYLOAD:
 				if (ntohs(tag->tag_len) == 2)
-					ppp_max_payload = ntohs(*(uint16_t *)tag->tag_data);
+					ppp_max_payload = u_read_be16(tag->tag_data);
 				break;
 		}
 	}
@@ -1092,7 +1113,7 @@ tags_done:
 	if (ppp_max_payload > serv->mtu - 8)
 		ppp_max_payload = serv->mtu - 8;
 
-	if (pado_delay) {
+	if (delay) {
 		list_for_each_entry(pado, &serv->pado_list, entry) {
 			if (memcmp(pado->addr, ethhdr->h_source, ETH_ALEN))
 				continue;
@@ -1123,8 +1144,8 @@ tags_done:
 		pado->ppp_max_payload = ppp_max_payload;
 
 		pado->timer.expire = pado_timer;
-		pado->timer.expire_tv.tv_sec = pado_delay / 1000;
-		pado->timer.expire_tv.tv_usec = (pado_delay % 1000) * 1000;
+		pado->timer.expire_tv.tv_sec = delay / 1000;
+		pado->timer.expire_tv.tv_usec = (delay % 1000) * 1000;
 
 		triton_timer_add(&serv->ctx, &pado->timer, 0);
 
@@ -1145,6 +1166,7 @@ static void pppoe_recv_PADR(struct pppoe_serv_t *serv, uint8_t *pack, int size)
 	struct pppoe_tag *service_name_tag = NULL;
 	struct pppoe_tag *tr101_tag = NULL;
 	int n, service_match = 0;
+	int service_name_count = 0;
 	struct pppoe_conn_t *conn;
 	int vendor_id;
 	uint16_t ppp_max_payload = 0;
@@ -1193,6 +1215,7 @@ static void pppoe_recv_PADR(struct pppoe_serv_t *serv, uint8_t *pack, int size)
 				goto padr_tags_done;
 			case TAG_SERVICE_NAME:
 				service_name_tag = tag;
+				service_name_count++;
 				if (tag->tag_len == 0)
 					service_match = 1;
 				else if (conf_service_name[0]) {
@@ -1221,14 +1244,14 @@ static void pppoe_recv_PADR(struct pppoe_serv_t *serv, uint8_t *pack, int size)
 			case TAG_VENDOR_SPECIFIC:
 				if (ntohs(tag->tag_len) < 4)
 					continue;
-				vendor_id = ntohl(*(uint32_t *)tag->tag_data);
+				vendor_id = u_read_be32(tag->tag_data);
 				if (vendor_id == VENDOR_ADSL_FORUM)
 					if (conf_tr101)
 						tr101_tag = tag;
 				break;
 			case TAG_PPP_MAX_PAYLOAD:
 				if (ntohs(tag->tag_len) == 2)
-					ppp_max_payload = ntohs(*(uint16_t *)tag->tag_data);
+					ppp_max_payload = u_read_be16(tag->tag_data);
 				break;
 		}
 	}
@@ -1240,9 +1263,9 @@ padr_tags_done:
 		return;
 	}
 
-	if (!service_name_tag) {
+	if (service_name_count != 1) {
 		if (conf_verbose)
-			log_warn("pppoe: discard PADR packet (no Service-Name tag present)\n");
+			log_warn("pppoe: discard PADR packet (expected exactly one Service-Name tag)\n");
 		return;
 	}
 
@@ -1370,7 +1393,20 @@ static void pppoe_serv_timeout(struct triton_timer_t *t)
 	pppoe_server_free(serv);
 }
 
-static int parse_server(const char *opt, int *padi_limit, struct ap_net **net)
+static int parse_pado_delay(const char *str, int *delay, char **endptr)
+{
+	long v = strtol(str, endptr, 10);
+
+	if (*endptr == str || (**endptr != 0 && **endptr != ','))
+		return -1;
+	if (v < -1 || v > 60000)
+		return -1;
+
+	*delay = v;
+	return 0;
+}
+
+static int parse_server(const char *opt, int *padi_limit, int *pado_delay, struct ap_net **net)
 {
 	char *ptr, *endptr;
 	char name[64];
@@ -1385,6 +1421,10 @@ static int parse_server(const char *opt, int *padi_limit, struct ap_net **net)
 			if (*endptr != 0 && *endptr != ',')
 				goto out_err;
 			opt = endptr;
+		} else if (!strncmp(opt, "pado-delay=", sizeof("pado-delay=") - 1)) {
+			if (parse_pado_delay(ptr + 1, pado_delay, &endptr))
+				goto out_err;
+			opt = endptr;
 		} else if (!strncmp(opt, "net=", sizeof("net=") - 1)) {
 			ptr++;
 			for (endptr = ptr + 1; *endptr && *endptr != ','; endptr++);
@@ -1395,6 +1435,7 @@ static int parse_server(const char *opt, int *padi_limit, struct ap_net **net)
 			*net = ap_net_find(name);
 			if (!*net)
 				goto out_err;
+			opt = endptr;
 		} else
 			goto out_err;
 	}
@@ -1486,9 +1527,10 @@ static void __pppoe_server_start(const char *ifname, const char *opt, void *cli,
 	struct pppoe_serv_t *serv;
 	struct ifreq ifr;
 	int padi_limit = conf_padi_limit;
+	int serv_pado_delay = INT_MIN;
 	net = def_net;
 
-	if (parse_server(opt, &padi_limit, &net)) {
+	if (parse_server(opt, &padi_limit, &serv_pado_delay, &net)) {
 		if (cli)
 			cli_sendv(cli, "failed to parse '%s'\r\n", opt);
 		else
@@ -1590,6 +1632,10 @@ static void __pppoe_server_start(const char *ifname, const char *opt, void *cli,
 	INIT_LIST_HEAD(&serv->pado_list);
 	INIT_LIST_HEAD(&serv->padi_list);
 	serv->padi_limit = padi_limit;
+	if (serv_pado_delay != INT_MIN) {
+		serv->pado_delay = serv_pado_delay;
+		serv->pado_delay_set = 1;
+	}
 
 	triton_context_register(&serv->ctx, serv);
 
@@ -1668,6 +1714,31 @@ void pppoe_server_free(struct pppoe_serv_t *serv)
 	triton_context_unregister(&serv->ctx);
 	_free(serv->ifname);
 	_free(serv);
+}
+
+int pppoe_server_set_pado_delay(const char *ifname, const char *val)
+{
+	struct pppoe_serv_t *serv;
+	int delay = 0, set = 1, found = 0;
+	char *endptr;
+
+	if (!strcmp(val, "default") || !strcmp(val, "global"))
+		set = 0;
+	else if (parse_pado_delay(val, &delay, &endptr) || *endptr)
+		return -1;
+
+	pthread_rwlock_rdlock(&serv_lock);
+	list_for_each_entry(serv, &serv_list, entry) {
+		if (strcmp(serv->ifname, ifname))
+			continue;
+		__atomic_store_n(&serv->pado_delay, delay, __ATOMIC_RELAXED);
+		__atomic_store_n(&serv->pado_delay_set, set, __ATOMIC_RELAXED);
+		found = 1;
+		break;
+	}
+	pthread_rwlock_unlock(&serv_lock);
+
+	return found ? 0 : -2;
 }
 
 void pppoe_server_stop(const char *ifname)
